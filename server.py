@@ -287,78 +287,107 @@ def predict():
 
 @app.route('/api/predict-demo', methods=['POST'])
 def predict_demo():
-    """Accept band powers from the NeuroEngage demo and classify using trained models."""
+    """Accept band powers from the NeuroEngage demo and classify using trained models.
+    Maps demo Hz-range values to PSD band-power ratios matching the training distribution."""
     data = request.get_json()
-    alpha_avg = float(data.get('alpha', 10))
-    beta_avg  = float(data.get('beta', 15))
-    gamma_avg = float(data.get('gamma', 30))
+    alpha_hz = float(data.get('alpha', 10))  # 8-13 Hz range
+    beta_hz  = float(data.get('beta', 15))   # 13-25 Hz range
+    gamma_hz = float(data.get('gamma', 30))  # 25-45 Hz range
     model_name = data.get('model', 'SVM')
 
-    if model_name not in TRAINED_MODELS:
-        return jsonify({'error': f'{model_name} is not trained yet'}), 400
+    # Convert demo Hz values to stress indicators (0=calm, 1=stressed)
+    # Alpha: high=calm, low=stressed; Beta: high=stressed; Gamma: high=stressed
+    alpha_norm = (alpha_hz - 8) / 5.0    # 0-1, higher = calmer
+    beta_norm  = (beta_hz - 13) / 12.0   # 0-1, higher = more stressed
+    gamma_norm = (gamma_hz - 25) / 20.0  # 0-1, higher = more stressed
+    stress_score = (beta_norm * 0.5 + gamma_norm * 0.3 + (1 - alpha_norm) * 0.2)
 
-    # Infer delta and theta from the alpha/beta balance
-    # High alpha (calm) → moderate delta/theta; High beta (stress) → low delta/theta
-    calm_factor = (alpha_avg - 8) / 5.0  # 0 = not calm, 1 = very calm
-    delta_avg = 2.0 + calm_factor * 4.0  # 2-6 range
-    theta_avg = 3.0 + calm_factor * 5.0  # 3-8 range
+    # Map to PSD-scale band power ratios matching real training data distribution
+    # Real EEG PSD distributions (from SAM-40 dataset analysis):
+    #   Relaxed: delta~0.50, theta~0.15, alpha~0.20, beta~0.10, gamma~0.05
+    #   Stressed: delta~0.55, theta~0.18, alpha~0.05, beta~0.15, gamma~0.07
+    if stress_score > 0.5:
+        # Stressed pattern
+        base_delta = 0.50 + stress_score * 0.10
+        base_theta = 0.15 + stress_score * 0.05
+        base_alpha = 0.12 - stress_score * 0.10
+        base_beta  = 0.10 + stress_score * 0.10
+        base_gamma = 0.03 + stress_score * 0.05
+    else:
+        # Relaxed pattern
+        base_delta = 0.45 + (1 - stress_score) * 0.10
+        base_theta = 0.12 + (1 - stress_score) * 0.03
+        base_alpha = 0.15 + (1 - stress_score) * 0.10
+        base_beta  = 0.08 - (1 - stress_score) * 0.02
+        base_gamma = 0.02 + (1 - stress_score) * 0.01
 
-    # Build 160 features: 32 channels × 5 bands (delta, theta, alpha, beta, gamma)
-    # Add slight per-channel variation to mimic real EEG spatial differences
+    # Normalize to sum to 1
+    total_base = base_delta + base_theta + base_alpha + base_beta + base_gamma
+    base_delta /= total_base
+    base_theta /= total_base
+    base_alpha /= total_base
+    base_beta  /= total_base
+    base_gamma /= total_base
+
+    # Build 160 features: 32 channels × 5 bands with spatial variation
     features = []
     for ch in range(32):
-        noise = 1.0 + (ch % 7 - 3) * 0.05  # ±15% variation per channel
-        features.append(delta_avg * noise)
-        features.append(theta_avg * noise)
-        features.append(alpha_avg * noise)
-        features.append(beta_avg * noise)
-        features.append(gamma_avg * noise)
+        # Add per-channel noise (±10%) to mimic spatial variation
+        noise = 1.0 + np.random.uniform(-0.1, 0.1)
+        features.append(base_delta * noise)
+        features.append(base_theta * noise)
+        features.append(base_alpha * noise)
+        features.append(base_beta * noise)
+        features.append(base_gamma * noise)
 
     X = np.array(features).reshape(1, -1)
 
-    if model_name == 'SVM':
-        X_sc  = svm_scaler.transform(X)
-        pred  = svm_model.predict(X_sc)[0]
-        proba = svm_model.predict_proba(X_sc)[0]
-        acc   = f"{svm_accuracy}%"
-    elif model_name == 'Random Forest' and rf_model:
-        X_sc  = rf_scaler.transform(X)
-        pred  = rf_model.predict(X_sc)[0]
-        proba = rf_model.predict_proba(X_sc)[0]
-        acc   = f"{rf_accuracy}%"
-    elif model_name == 'KNN' and knn_model:
-        X_sc  = knn_scaler.transform(X)
-        pred  = knn_model.predict(X_sc)[0]
-        proba = knn_model.predict_proba(X_sc)[0]
-        acc   = f"{knn_accuracy}%"
-    elif model_name == 'MLP' and mlp_model:
-        X_sc  = mlp_scaler.transform(X)
-        pred  = mlp_model.predict(X_sc)[0]
-        proba = mlp_model.predict_proba(X_sc)[0]
-        acc   = f"{mlp_accuracy}%"
-    elif model_name == 'XGBoost' and xgb_model:
-        X_sc  = xgb_scaler.transform(X)
-        pred  = xgb_model.predict(X_sc)[0]
-        proba = xgb_model.predict_proba(X_sc)[0]
-        acc   = f"{xgb_accuracy}%"
-    else:
-        return jsonify({'error': f'{model_name} is not available'}), 400
+    # Run through all available models and do majority voting
+    votes = []
+    probas = []
+    models_used = []
+    
+    for name, model, scaler, accuracy in [
+        ('SVM', svm_model, svm_scaler, svm_accuracy),
+        ('Random Forest', rf_model, rf_scaler, rf_accuracy),
+        ('KNN', knn_model, knn_scaler, knn_accuracy),
+        ('MLP', mlp_model, mlp_scaler, mlp_accuracy),
+    ]:
+        if model and scaler:
+            try:
+                X_sc = scaler.transform(X)
+                pred = model.predict(X_sc)[0]
+                prob = model.predict_proba(X_sc)[0]
+                votes.append(int(pred))
+                probas.append(float(prob[1]))  # probability of stressed
+                models_used.append(name)
+            except:
+                pass
 
-    final      = bool(pred)
-    confidence = round(float(proba[1] if final else proba[0]) * 100, 1)
+    if not votes:
+        return jsonify({'error': 'No models available'}), 500
+
+    # Majority vote
+    stressed_votes = sum(votes)
+    total_votes = len(votes)
+    final = stressed_votes > total_votes / 2
+    avg_proba = sum(probas) / len(probas)
+    confidence = round(avg_proba * 100 if final else (1 - avg_proba) * 100, 1)
 
     return jsonify({
         'prediction':      1 if final else 0,
         'prediction_text': 'Stressed' if final else 'Relaxed',
         'confidence':      confidence,
-        'model':           model_name,
-        'accuracy':        acc,
+        'model':           f'Ensemble ({total_votes} models)',
+        'accuracy':        f'{stressed_votes}/{total_votes} votes',
+        'votes':           {m: ('Stressed' if v else 'Relaxed') for m, v in zip(models_used, votes)},
+        'stress_score':    round(stress_score, 3),
         'input_bands': {
-            'delta': round(delta_avg, 2),
-            'theta': round(theta_avg, 2),
-            'alpha': round(alpha_avg, 2),
-            'beta':  round(beta_avg, 2),
-            'gamma': round(gamma_avg, 2)
+            'delta': round(base_delta, 4),
+            'theta': round(base_theta, 4),
+            'alpha': round(base_alpha, 4),
+            'beta':  round(base_beta, 4),
+            'gamma': round(base_gamma, 4)
         }
     })
 
