@@ -285,5 +285,82 @@ def predict():
         'accuracy':        acc
     })
 
+@app.route('/api/predict-demo', methods=['POST'])
+def predict_demo():
+    """Accept band powers from the NeuroEngage demo and classify using trained models."""
+    data = request.get_json()
+    alpha_avg = float(data.get('alpha', 10))
+    beta_avg  = float(data.get('beta', 15))
+    gamma_avg = float(data.get('gamma', 30))
+    model_name = data.get('model', 'SVM')
+
+    if model_name not in TRAINED_MODELS:
+        return jsonify({'error': f'{model_name} is not trained yet'}), 400
+
+    # Infer delta and theta from the alpha/beta balance
+    # High alpha (calm) → moderate delta/theta; High beta (stress) → low delta/theta
+    calm_factor = (alpha_avg - 8) / 5.0  # 0 = not calm, 1 = very calm
+    delta_avg = 2.0 + calm_factor * 4.0  # 2-6 range
+    theta_avg = 3.0 + calm_factor * 5.0  # 3-8 range
+
+    # Build 160 features: 32 channels × 5 bands (delta, theta, alpha, beta, gamma)
+    # Add slight per-channel variation to mimic real EEG spatial differences
+    features = []
+    for ch in range(32):
+        noise = 1.0 + (ch % 7 - 3) * 0.05  # ±15% variation per channel
+        features.append(delta_avg * noise)
+        features.append(theta_avg * noise)
+        features.append(alpha_avg * noise)
+        features.append(beta_avg * noise)
+        features.append(gamma_avg * noise)
+
+    X = np.array(features).reshape(1, -1)
+
+    if model_name == 'SVM':
+        X_sc  = svm_scaler.transform(X)
+        pred  = svm_model.predict(X_sc)[0]
+        proba = svm_model.predict_proba(X_sc)[0]
+        acc   = f"{svm_accuracy}%"
+    elif model_name == 'Random Forest' and rf_model:
+        X_sc  = rf_scaler.transform(X)
+        pred  = rf_model.predict(X_sc)[0]
+        proba = rf_model.predict_proba(X_sc)[0]
+        acc   = f"{rf_accuracy}%"
+    elif model_name == 'KNN' and knn_model:
+        X_sc  = knn_scaler.transform(X)
+        pred  = knn_model.predict(X_sc)[0]
+        proba = knn_model.predict_proba(X_sc)[0]
+        acc   = f"{knn_accuracy}%"
+    elif model_name == 'MLP' and mlp_model:
+        X_sc  = mlp_scaler.transform(X)
+        pred  = mlp_model.predict(X_sc)[0]
+        proba = mlp_model.predict_proba(X_sc)[0]
+        acc   = f"{mlp_accuracy}%"
+    elif model_name == 'XGBoost' and xgb_model:
+        X_sc  = xgb_scaler.transform(X)
+        pred  = xgb_model.predict(X_sc)[0]
+        proba = xgb_model.predict_proba(X_sc)[0]
+        acc   = f"{xgb_accuracy}%"
+    else:
+        return jsonify({'error': f'{model_name} is not available'}), 400
+
+    final      = bool(pred)
+    confidence = round(float(proba[1] if final else proba[0]) * 100, 1)
+
+    return jsonify({
+        'prediction':      1 if final else 0,
+        'prediction_text': 'Stressed' if final else 'Relaxed',
+        'confidence':      confidence,
+        'model':           model_name,
+        'accuracy':        acc,
+        'input_bands': {
+            'delta': round(delta_avg, 2),
+            'theta': round(theta_avg, 2),
+            'alpha': round(alpha_avg, 2),
+            'beta':  round(beta_avg, 2),
+            'gamma': round(gamma_avg, 2)
+        }
+    })
+
 if __name__ == '__main__':
     app.run(debug=False, host='0.0.0.0', port=5002)
